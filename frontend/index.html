@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Ventana de Chat (Cliente)</title>
+    <script src="https://js.pusher.com/8.4.0/pusher.min.js"></script>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #f5f7fb; }
+      header { background: #1f6feb; color: white; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; }
+      .container { max-width: 760px; margin: 24px auto; background: #fff; border-radius: 12px; box-shadow: 0 6px 16px rgba(0,0,0,.08); overflow: hidden; }
+      .messages { padding: 16px; height: 420px; overflow-y: auto; background: #fafafa; }
+      .msg { margin: 8px 0; max-width: 72%; padding: 10px 12px; border-radius: 10px; display: inline-block; }
+      .msg.me { background: #dbeafe; color: #0b3d91; border-top-right-radius: 2px; }
+      .msg.other { background: #ecfdf5; color: #065f46; border-top-left-radius: 2px; }
+      .meta { font-size: 12px; opacity: .7; margin-top: 4px; }
+      .composer { display: flex; gap: 8px; border-top: 1px solid #eee; padding: 12px; }
+      .composer input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #d3d3d3; }
+      .composer button { background: #1f6feb; color: white; border: none; padding: 10px 14px; border-radius: 8px; cursor: pointer; }
+      .composer button:disabled { opacity: .6; cursor: not-allowed; }
+      .hint { font-size: 12px; color: #555; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>Chat del Cliente</strong>
+      <span id="clientLabel" class="hint"></span>
+    </header>
+
+    <div class="container">
+      <div id="messages" class="messages"></div>
+      <div class="composer">
+        <input id="input" type="text" placeholder="Escribe tu mensaje..." />
+        <button id="sendBtn">Enviar</button>
+      </div>
+    </div>
+
+    <script>
+      // Config
+      const PUSHER_KEY = '4e4b68e40f71c89c5918';
+      const PUSHER_CLUSTER = 'us2';
+      const API = location.origin.includes('localhost') || location.origin.startsWith('http://127.0.0.1')
+        ? location.origin
+        : 'http://127.0.0.1:5000';
+
+      // Estado del cliente (acepta override vía query ?client_id=...)
+      const qs = new URLSearchParams(location.search);
+      const overrideId = qs.get('client_id');
+      let clientId = overrideId || localStorage.getItem('clientId');
+      if (!clientId) {
+        clientId = 'c' + Math.random().toString(36).slice(2, 8);
+      }
+      // Mantener consistencia entre sesiones
+      if (overrideId) {
+        localStorage.setItem('clientId', overrideId);
+      } else {
+        localStorage.setItem('clientId', clientId);
+      }
+      document.getElementById('clientLabel').textContent = `ID: ${clientId}`;
+
+      const messagesEl = document.getElementById('messages');
+      const inputEl = document.getElementById('input');
+      const sendBtn = document.getElementById('sendBtn');
+
+      function addMessage({from, message, timestamp}) {
+        const wrap = document.createElement('div');
+        wrap.className = `msg ${from === 'client' ? 'me' : 'other'}`;
+        wrap.innerHTML = `${message}<div class="meta">${new Date(timestamp || Date.now()).toLocaleTimeString()}</div>`;
+        messagesEl.appendChild(wrap);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      async function loadHistory() {
+        try {
+          const res = await fetch(`${API}/api/messages?client_id=${clientId}`);
+          const data = await res.json();
+          messagesEl.innerHTML = '';
+          if (data.messages && Array.isArray(data.messages)) {
+            data.messages.forEach(addMessage);
+          }
+        } catch (e) { console.error(e); }
+      }
+
+      // Pusher
+      Pusher.logToConsole = false;
+      const pusher = new Pusher(PUSHER_KEY, { cluster: PUSHER_CLUSTER });
+      const channel = pusher.subscribe(`client-${clientId}`);
+      channel.bind('admin-reply', (data) => addMessage(data));
+
+      // Envío
+      async function send() {
+        const text = inputEl.value.trim();
+        if (!text) return;
+        inputEl.value = '';
+        const payload = { client_id: clientId, message: text };
+        addMessage({from: 'client', message: text, timestamp: Date.now()});
+        try {
+          await fetch(`${API}/api/message`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload)
+          });
+        } catch (e) { console.error(e); }
+      }
+      sendBtn.onclick = send;
+      inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+
+      loadHistory();
+    </script>
+  </body>
+</html>

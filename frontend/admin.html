@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Bandeja de Mensajes (Admin)</title>
+    <script src="https://js.pusher.com/8.4.0/pusher.min.js"></script>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #f5f7fb; }
+      header { background: #0f766e; color: white; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; }
+      .layout { display: grid; grid-template-columns: 260px 1fr; height: calc(100vh - 56px); }
+      .sidebar { border-right: 1px solid #e5e7eb; background: #fff; overflow-y: auto; }
+      .sidebar h3 { margin: 12px; }
+      .client { padding: 10px 12px; cursor: pointer; border-bottom: 1px solid #f0f0f0; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+      .client.active { background: #f0fdf4; }
+      .client .name { flex:1; }
+      .client .del { font-size:12px; color:#b91c1c; background:#fee2e2; border:1px solid #fca5a5; padding:4px 8px; border-radius:6px; cursor:pointer; }
+      .thread { display: flex; flex-direction: column; height: 100%; }
+      .messages { flex: 1; padding: 16px; overflow-y: auto; background: #fafafa; }
+      .msg { margin: 8px 0; max-width: 72%; padding: 10px 12px; border-radius: 10px; display: inline-block; }
+      .msg.client { background: #fff7ed; color: #7c2d12; border-top-left-radius: 2px; }
+      .msg.admin { background: #e0f2fe; color: #075985; border-top-right-radius: 2px; }
+      .meta { font-size: 12px; opacity: .7; margin-top: 4px; }
+      .composer { display: flex; gap: 8px; border-top: 1px solid #eee; padding: 12px; }
+      .composer input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #d3d3d3; }
+      .composer button { background: #0f766e; color: white; border: none; padding: 10px 14px; border-radius: 8px; cursor: pointer; }
+      .hint { font-size: 12px; color: #555; }
+      /* Toast/avisos */
+      .toast { position: fixed; top: 12px; right: 12px; padding: 10px 12px; border-radius: 8px; color: #0b0b0b; box-shadow: 0 6px 16px rgba(0,0,0,.12); display:none; }
+      .toast.success { background: #dcfce7; border: 1px solid #86efac; }
+      .toast.error { background: #fee2e2; border: 1px solid #fca5a5; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>Bandeja de Mensajes</strong>
+      <div style="display:flex; align-items:center; gap:12px;">
+        <span class="hint">Responde en paralelo sin cruces por canal</span>
+        <button id="applySqlBtn" class="del" style="background:#e0e7ff; border:1px solid #93c5fd; color:#1e40af;">Aplicar database.sql</button>
+      </div>
+    </header>
+    <div class="layout">
+      <aside class="sidebar">
+        <h3>Clientes</h3>
+        <div id="clients"></div>
+      </aside>
+      <section class="thread">
+        <div id="threadHeader" style="padding: 12px 16px; background:#fff; border-bottom:1px solid #eee;">Selecciona un cliente</div>
+        <div id="messages" class="messages"></div>
+        <div class="composer">
+          <input id="input" type="text" placeholder="Escribe una respuesta..." />
+          <button id="sendBtn">Enviar</button>
+        </div>
+      </section>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      const PUSHER_KEY = '4e4b68e40f71c89c5918';
+      const PUSHER_CLUSTER = 'us2';
+      const API = location.origin.includes('localhost') || location.origin.startsWith('http://127.0.0.1')
+        ? location.origin
+        : 'http://127.0.0.1:5000';
+
+      const clientsEl = document.getElementById('clients');
+      const messagesEl = document.getElementById('messages');
+      const inputEl = document.getElementById('input');
+      const sendBtn = document.getElementById('sendBtn');
+      const headerEl = document.getElementById('threadHeader');
+      const toastEl = document.getElementById('toast');
+      const applySqlBtn = document.getElementById('applySqlBtn');
+      const qs = new URLSearchParams(location.search);
+      const defaultClientId = qs.get('client_id');
+
+      let activeClient = null;
+      let subscriptions = {}; // clientId -> channel
+
+      function addMessage({from, message, timestamp}) {
+        const wrap = document.createElement('div');
+        wrap.className = `msg ${from}`;
+        wrap.innerHTML = `${message}<div class="meta">${new Date(timestamp || Date.now()).toLocaleTimeString()}</div>`;
+        messagesEl.appendChild(wrap);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      async function loadClients() {
+        try {
+          const res = await fetch(`${API}/api/clients`);
+          const data = await res.json();
+          const list = Array.isArray(data.clients) ? data.clients : [];
+          clientsEl.innerHTML = '';
+          list.forEach(client => {
+            const div = document.createElement('div');
+            div.className = 'client' + (client.id === activeClient ? ' active' : '');
+            const name = document.createElement('span');
+            name.className = 'name';
+            name.textContent = client.id;
+            name.onclick = () => selectClient(client.id);
+            const del = document.createElement('button');
+            del.className = 'del';
+            del.textContent = 'Eliminar';
+            del.onclick = (e) => { e.stopPropagation(); deleteClient(client.id); };
+            div.appendChild(name);
+            div.appendChild(del);
+            clientsEl.appendChild(div);
+          });
+          // Auto-seleccionar si viene en la URL
+          if (defaultClientId && (!activeClient || activeClient !== defaultClientId)) {
+            selectClient(defaultClientId);
+          }
+        } catch (e) { console.error(e); }
+      }
+
+      async function loadThread(cid) {
+        try {
+          const res = await fetch(`${API}/api/messages?client_id=${cid}`);
+          const data = await res.json();
+          messagesEl.innerHTML = '';
+          if (data.messages && Array.isArray(data.messages)) {
+            data.messages.forEach(addMessage);
+          }
+        } catch (e) { console.error(e); }
+      }
+
+      function selectClient(cid) {
+        activeClient = cid;
+        headerEl.textContent = `Cliente: ${cid}`;
+        Array.from(clientsEl.children).forEach(el => {
+          el.classList.toggle('active', el.textContent === cid);
+        });
+        loadThread(cid);
+        subscribeToClient(cid);
+      }
+
+      // Pusher set up
+      Pusher.logToConsole = false;
+      const pusher = new Pusher(PUSHER_KEY, { cluster: PUSHER_CLUSTER });
+      const adminNotify = pusher.subscribe('admin-notify');
+      adminNotify.bind('new-client', ({client_id}) => {
+        // Nuevo cliente -> refrescar lista
+        loadClients();
+        // Auto-seleccionar si no hay activo
+        if (!activeClient) selectClient(client_id);
+      });
+
+      function subscribeToClient(cid) {
+        if (subscriptions[cid]) return; // ya suscrito
+        const ch = pusher.subscribe(`client-${cid}`);
+        ch.bind('client-message', (data) => {
+          if (activeClient === cid) addMessage(data);
+        });
+        subscriptions[cid] = ch;
+      }
+
+      function showToast(message, variant = 'success', timeout = 2500) {
+        toastEl.textContent = message;
+        toastEl.className = `toast ${variant}`;
+        toastEl.style.display = 'block';
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => { toastEl.style.display = 'none'; }, timeout);
+      }
+
+      async function applyDatabaseSQL() {
+        const ok = confirm('¿Seguro de aplicar el archivo database.sql?\nEsto intenta crear la base y tablas si no existen.');
+        if (!ok) return;
+        try {
+          const res = await fetch(`${API}/api/initdb-from-file`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ confirm: true, file_path: 'database.sql' }),
+          });
+          const data = await res.json();
+          if (data.success) {
+            showToast('database.sql aplicado correctamente', 'success');
+            // Después de aplicar, refrescar lista por si cambia orden
+            loadClients();
+          } else {
+            showToast('Error aplicando database.sql: ' + (data.error || 'desconocido'), 'error', 4000);
+          }
+        } catch (e) {
+          console.error(e);
+          showToast('Error de red aplicando database.sql', 'error', 4000);
+        }
+      }
+
+      async function deleteClient(cid) {
+        const ok = confirm(`¿Seguro de eliminar este chat?\nCliente: ${cid}`);
+        if (!ok) return;
+        try {
+          const res = await fetch(`${API}/api/client?client_id=${encodeURIComponent(cid)}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (data && data.success) {
+            if (activeClient === cid) {
+              activeClient = null;
+              headerEl.textContent = 'Selecciona un cliente';
+              messagesEl.innerHTML = '';
+            }
+            // quitar suscripción si existía
+            if (subscriptions[cid]) {
+              pusher.unsubscribe(`client-${cid}`);
+              delete subscriptions[cid];
+            }
+            loadClients();
+            showToast('Chat eliminado correctamente', 'success');
+          } else {
+            showToast('No se pudo eliminar: ' + (data.error || 'Error desconocido'), 'error', 3500);
+          }
+        } catch (e) {
+          console.error(e);
+          showToast('Error eliminando el cliente', 'error', 3500);
+        }
+      }
+
+      async function send() {
+        const text = inputEl.value.trim();
+        if (!text || !activeClient) return;
+        inputEl.value = '';
+        const payload = { client_id: activeClient, message: text };
+        addMessage({from: 'admin', message: text, timestamp: Date.now()});
+        try {
+          await fetch(`${API}/api/reply`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload)
+          });
+        } catch (e) { console.error(e); }
+      }
+      sendBtn.onclick = send;
+      inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+
+      // Inicialización
+      loadClients();
+      applySqlBtn.onclick = applyDatabaseSQL;
+    </script>
+  </body>
+</html>
